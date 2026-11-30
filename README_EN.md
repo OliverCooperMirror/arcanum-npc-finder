@@ -108,3 +108,8 @@ go build -o arcanum_npc_finder .
 * `main.go` — Virtual File System (`VFS`), `.dat` archive parser, binary reader (`binReader`), `CP1252 → UTF-8` decoder, version `119` object parser (`.pro`, `.mob`, `.sec`), procedural sector resolver (`terrain.tdf`), `rules/map.patch` applicator, and CLI entry point.
 * `npc_details.go` — Content indexer (`contentIndex`), `.scr` bytecode and `.dlg` parsers, script call graph (`bfsForward` / `bfsReverse`), NPC inspector, and implementations for `-item`, `-key`, `-quest`, `-dialog`, and `-sector` modes.
 * `go.mod` — Go module definition (`arcanum-npc-finder`).
+
+---
+## Acknowledgments
+
+* Special thanks to [@cdomergue](https://github.com/cdomergue) for the idea and for [arcanum-modern](https://github.com/cdomergue/arcanum-modern), which served as an inspiration and valuable reference for Arcanum's resource layout and binary formats.
