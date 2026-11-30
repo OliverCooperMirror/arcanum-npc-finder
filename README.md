@@ -115,5 +115,5 @@ go build -o arcanum_npc_finder .
 
 ## Acknowledgments
 
-* Special thanks to [@cdomergue](https://github.com/cdomergue) for the idea and for [arcanum-modern](https://github.com), which served as an inspiration and valuable reference for Arcanum's resource layout and binary formats.
+* Special thanks to [@cdomergue](https://github.com/cdomergue) for the idea and for [arcanum-modern](https://github.com/cdomergue/arcanum-modern), which served as an inspiration and valuable reference for Arcanum's resource layout and binary formats.
 
