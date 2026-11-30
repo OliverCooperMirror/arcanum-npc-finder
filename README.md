@@ -1,3 +1,5 @@
+[English version](README_EN.md)
+
 # arcanum-npc-finder
 
 Консольная утилита (CLI) на Go для глубокого статического анализа, индексации и поиска игровых сущностей в ресурсах **Arcanum: Of Steamworks and Magick Obscura**.
