@@ -56,6 +56,7 @@ go build -o arcanum_npc_finder .
 | `-details` | Extended inspection for matched NPCs: `obj_flags`, direct and transitive scripts, call chains, dialog lines, `InvenSource`, and grouped inventory |
 | `-item <query>` | Search items by name or `ProtoID`: map locations, owners (NPCs/containers), `InvenSource` loot tables, and `InvenSourceBuy` merchants |
 | `-key <query>` | Search keys, doors, and locks by description from `gamekey.mes` or numeric `KeyID` |
+| `-container <query>` | Search containers (chests, cabinets, stashes) by name, `ProtoID`, `GUID`, map name, or sector (`map_name:X,Y` / `map_name:SectorID`): lock difficulty, required key and its world locations, attached scripts/traps, `InvenSource`, and grouped inventory |
 | `-quest <query>` | Search quests by description from `gamequestlog.mes` or `QuestID`, references in `.scr`/`.dlg`, and linked NPCs |
 | `-dialog <query>` | Search dialogs by `DialogID`, `.dlg` filename, or dialogue text substring, showing linked NPCs and caller scripts |
 | `-sector <query>` | Inspect a map sector (`map_name:X,Y` or `map_name:SectorID`): sector-wide script, tile scripts, and all objects |
@@ -100,13 +101,18 @@ go build -o arcanum_npc_finder .
 ```bash
 ./arcanum_npc_finder -game /path/to/Arcanum -script 2786
 ```
+**8. Inspect containers, locks, traps, and loot by name, map, or sector:**
+```bash
+./arcanum_npc_finder -game /path/to/Arcanum -container "Chest"
+./arcanum_npc_finder -game /path/to/Arcanum -container "arcanum1-024-fixed:1409,1314"
+```
 
 ---
 
 ## Project Structure
 
 * `main.go` — Virtual File System (`VFS`), `.dat` archive parser, binary reader (`binReader`), `CP1252 → UTF-8` decoder, version `119` object parser (`.pro`, `.mob`, `.sec`), procedural sector resolver (`terrain.tdf`), `rules/map.patch` applicator, and CLI entry point.
-* `npc_details.go` — Content indexer (`contentIndex`), `.scr` bytecode and `.dlg` parsers, script call graph (`bfsForward` / `bfsReverse`), NPC inspector, and implementations for `-item`, `-key`, `-quest`, `-dialog`, and `-sector` modes.
+* `npc_details.go` — content index builder (`contentIndex`), `.scr` bytecode and `.dlg` dialogue parsers, call graph (`bfsForward` / `bfsReverse`), NPC inspection, and `-item`, `-key`, `-container`, `-quest`, `-dialog`, `-sector` modes.
 * `go.mod` — Go module definition (`arcanum-npc-finder`).
 
 ---
