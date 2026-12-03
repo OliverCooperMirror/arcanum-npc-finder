@@ -61,6 +61,8 @@ go build -o arcanum_npc_finder .
 | `-dialog <query>` | Search dialogs by `DialogID`, `.dlg` filename, or dialogue text substring, showing linked NPCs and caller scripts |
 | `-sector <query>` | Inspect a map sector (`map_name:X,Y` or `map_name:SectorID`): sector-wide script, tile scripts, and all objects |
 | `-script <ScriptID>` | Full reverse lookup of all object prototypes and instances bound to a given `ScriptID` |
+| `-gf <query>` | Search references to a global flag (`gf`) or global variable (`gv`) by ID (formats: `42`, `#42`, `gf42`, `gv 42`): occurrences in `.scr`, `.dlg`, `rules/map.patch`, and bound objects/NPCs |
+| `-h`, `--help` | Display grouped help output for all options and usage examples (also shown when invoked without arguments) |
 
 ---
 
@@ -106,13 +108,18 @@ go build -o arcanum_npc_finder .
 ./arcanum_npc_finder -game /path/to/Arcanum -container "Chest"
 ./arcanum_npc_finder -game /path/to/Arcanum -container "arcanum1-024-fixed:1409,1314"
 ```
+**9. Search global flags and variables (`gf` / `gv`) by ID:**
+```bash
+./arcanum_npc_finder -game /path/to/Arcanum -gf 42
+./arcanum_npc_finder -game /path/to/Arcanum -gf "gf42"
+```
 
 ---
 
 ## Project Structure
 
 * `main.go` — Virtual File System (`VFS`), `.dat` archive parser, binary reader (`binReader`), `CP1252 → UTF-8` decoder, version `119` object parser (`.pro`, `.mob`, `.sec`), procedural sector resolver (`terrain.tdf`), `rules/map.patch` applicator, and CLI entry point.
-* `npc_details.go` — content index builder (`contentIndex`), `.scr` bytecode and `.dlg` dialogue parsers, call graph (`bfsForward` / `bfsReverse`), NPC inspection, and `-item`, `-key`, `-container`, `-quest`, `-dialog`, `-sector` modes.
+* `npc_details.go` — content index builder (`contentIndex`), `.scr` bytecode and `.dlg` dialogue parsers, call graph (`bfsForward` / `bfsReverse`), NPC inspection, and `-item`, `-key`, `-container`, `-quest`, `-dialog`, `-gf`, `-sector` modes.
 * `go.mod` — Go module definition (`arcanum-npc-finder`).
 
 ---
