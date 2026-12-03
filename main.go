@@ -1523,6 +1523,57 @@ func main() {
 	dialogQuery := flag.String("dialog", "", "Поиск диалогов по DialogID, имени .dlg-файла или подстроке в репликах")
 	gfQuery := flag.String("gf", "", "Поиск упоминаний глобального флага (gf) или глобальной переменной (gv) по ID (например: -gf 42)")
 	detailsFlag := flag.Bool("details", false, "Показывать скрипты, диалоги и инвентарь найденных NPC")
+
+	// Кастомная справка с группировкой параметров.
+	flag.Usage = func() {
+		out := flag.CommandLine.Output()
+		bin := filepath.Base(os.Args[0])
+
+		fmt.Fprintf(out, "Использование:\n  %s [параметры]\n\n", bin)
+
+		printFlag := func(name string) {
+			if f := flag.Lookup(name); f != nil {
+				fmt.Fprintf(out, "  %-22s %s\n", "-"+name, f.Usage)
+			}
+		}
+
+		fmt.Fprintln(out, "Основные параметры:")
+		printFlag("game")
+		printFlag("module")
+
+		fmt.Fprintln(out, "\nПоиск NPC:")
+		printFlag("name")
+		printFlag("guid")
+		printFlag("details")
+
+		fmt.Fprintln(out, "\nСпециализированные режимы поиска:")
+		printFlag("item")
+		printFlag("key")
+		printFlag("container")
+		printFlag("quest")
+		printFlag("dialog")
+		printFlag("sector")
+		printFlag("script")
+		printFlag("gf")
+
+		fmt.Fprintln(out, "\nСправка:")
+		fmt.Fprintf(out, "  %-22s %s\n", "-h, --help", "Показать эту справку")
+
+		fmt.Fprintln(out, "\nПримеры использования:")
+		fmt.Fprintf(out, "  %s -name \"Virgil\" -details\n", bin)
+		fmt.Fprintf(out, "  %s -item \"Healing Potion\"\n", bin)
+		fmt.Fprintf(out, "  %s -container \"arcanum1-024-fixed:1409,1314\"\n", bin)
+		fmt.Fprintf(out, "  %s -quest \"The Blades of Xerxes\"\n", bin)
+		fmt.Fprintf(out, "  %s -gf 42\n", bin)
+		fmt.Fprintf(out, "  %s -sector \"arcanum1-024-fixed:1409,1314\"\n", bin)
+	}
+
+	// Без аргументов показываем справку вместо индексации текущей директории.
+	if len(os.Args) == 1 {
+		flag.Usage()
+		os.Exit(0)
+	}
+
 	flag.Parse()
 
 	fmt.Printf("Индексация архивов и папок в %s...\n", *gamePath)
@@ -1551,7 +1602,7 @@ func main() {
 			}
 		}
 	}
-	
+
 	// Загрузка прототипов из .pro файлов
 	protos := make(map[uint32]gameObject)
 	for path := range vfs.files {
