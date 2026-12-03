@@ -20,6 +20,11 @@ import (
 // 1. ВИРТУАЛЬНАЯ ФАЙЛОВАЯ СИСТЕМА (VFS) С КЭШЕМ АРХИВОВ И ПОДДЕРЖКОЙ UAP
 // ============================================================================
 
+const (
+	maxArchiveEntrySize = 512 << 20 // 512 MiB: защита от повреждённых/злонамеренных записей DAT
+	maxArchiveTableSize = 256 << 20 // 256 MiB
+)
+
 type resourceSource struct {
 	filePath   string
 	inArchive  bool
@@ -86,6 +91,16 @@ func (v *VFS) Contains(virtualPath string) bool {
 
 func normalizePath(p string) string {
 	return strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+}
+
+// normalizePatchGUID приводит GUID из rules/map.patch к каноническому виду.
+// Сохраняет исходное значение для коротких или неизвестных префиксов.
+func normalizePatchGUID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) > 2 && (raw[0] == 'G' || raw[0] == 'g') {
+		return "G_" + strings.ReplaceAll(raw[2:], "_", "-")
+	}
+	return raw
 }
 
 func checkMarker(path, expected string) bool {
@@ -359,8 +374,11 @@ func (v *VFS) addArchive(archivePath string) error {
 	}
 
 	stat, err := f.Stat()
-	if err != nil || stat.Size() < 12 {
+	if err != nil {
 		return err
+	}
+	if stat.Size() < 12 {
+		return fmt.Errorf("архив %s слишком мал: %d байт", archivePath, stat.Size())
 	}
 	fileSize := stat.Size()
 
@@ -380,11 +398,11 @@ func (v *VFS) addArchive(archivePath string) error {
 
 	tableOffset := fileSize - 4 - tableDist
 	tableLen := tableDist + 4 - footerSize
-	if tableOffset < 0 || tableLen <= 0 {
-		return fmt.Errorf("некорректное смещение таблицы в %s", archivePath)
+	if tableOffset < 0 || tableLen < 8 || tableLen > maxArchiveTableSize || tableOffset > fileSize || tableLen > fileSize-tableOffset {
+		return fmt.Errorf("некорректные границы таблицы DAT в %s (offset=%d, size=%d)", archivePath, tableOffset, tableLen)
 	}
 
-	tableBuf := make([]byte, tableLen)
+	tableBuf := make([]byte, int(tableLen))
 	if _, err := f.ReadAt(tableBuf, tableOffset); err != nil {
 		return err
 	}
@@ -400,18 +418,18 @@ func (v *VFS) addArchive(archivePath string) error {
 	}
 
 	baseOffset := fileSize - tableDist - int64(tableSize)
-	if baseOffset < 0 {
+	if baseOffset < 0 || baseOffset > tableOffset {
 		return fmt.Errorf("некорректный baseOffset в %s", archivePath)
 	}
 
 	for i := uint32(0); i < count; i++ {
 		nameLen, err := br.u32()
 		if err != nil || nameLen == 0 || nameLen > 4096 {
-			break
+			return fmt.Errorf("повреждённая запись %d в таблице DAT %s: некорректная длина имени (%d): %v", i, archivePath, nameLen, err)
 		}
 		nameBuf, err := br.bytes(int(nameLen))
 		if err != nil {
-			break
+			return fmt.Errorf("повреждённое имя записи %d в DAT %s: %w", i, archivePath, err)
 		}
 		if nul := bytes.IndexByte(nameBuf, 0); nul >= 0 {
 			nameBuf = nameBuf[:nul]
@@ -421,25 +439,33 @@ func (v *VFS) addArchive(archivePath string) error {
 		// При любой ошибке чтения прерываем цикл, чтобы битая запись
 		// с нулевыми полями не попала в v.files.
 		if _, err := br.u32(); err != nil { // ptr
-			break
+			return fmt.Errorf("повреждённая запись %q в DAT %s: ptr: %w", name, archivePath, err)
 		}
 		flags, err := br.u32()
 		if err != nil {
-			break
+			return fmt.Errorf("повреждённая запись %q в DAT %s: flags: %w", name, archivePath, err)
 		}
 		size, err := br.u32()
 		if err != nil {
-			break
+			return fmt.Errorf("повреждённая запись %q в DAT %s: size: %w", name, archivePath, err)
 		}
 		packedSize, err := br.u32()
 		if err != nil {
-			break
+			return fmt.Errorf("повреждённая запись %q в DAT %s: packedSize: %w", name, archivePath, err)
 		}
 		offset, err := br.u32()
 		if err != nil {
-			break
+			return fmt.Errorf("повреждённая запись %q в DAT %s: offset: %w", name, archivePath, err)
 		}
 		if flags&(0x400|0x800) != 0 {
+			continue
+		}
+		entryOffset := baseOffset + int64(offset)
+		entrySize := int64(packedSize)
+		if flags&2 == 0 {
+			entrySize = int64(size)
+		}
+		if name == "" || size > maxArchiveEntrySize || packedSize > maxArchiveEntrySize || entryOffset < 0 || entryOffset > tableOffset || entrySize < 0 || entrySize > tableOffset-entryOffset {
 			continue
 		}
 		v.files[name] = resourceSource{
@@ -466,6 +492,9 @@ func (v *VFS) Read(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if src.size > maxArchiveEntrySize || src.packedSize > maxArchiveEntrySize {
+		return nil, fmt.Errorf("запись %s превышает лимит размера (%d/%d байт)", name, src.size, src.packedSize)
+	}
 	readLen := src.size
 	if src.compressed {
 		// Защита от повреждённых сжатых записей: если packedSize или size
@@ -489,7 +518,19 @@ func (v *VFS) Read(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer zr.Close()
-	return io.ReadAll(zr)
+	// Читаем не более ожидаемого размера + 1, чтобы обнаружить распаковку
+	// сверх заявленного размера и не допустить zip-bomb.
+	decoded, err := io.ReadAll(io.LimitReader(zr, int64(src.size)+1))
+	if err != nil {
+		return nil, fmt.Errorf("ошибка распаковки %s из %s: %w", name, src.filePath, err)
+	}
+	if uint64(len(decoded)) > uint64(src.size) {
+		return nil, fmt.Errorf("размер распакованной записи %s превышает заявленный: ожидалось %d, получено более %d байт", name, src.size, src.size)
+	}
+	if uint64(len(decoded)) < uint64(src.size) {
+		return nil, fmt.Errorf("неполные/повреждённые данные %s: ожидалось %d байт, получено %d", name, src.size, len(decoded))
+	}
+	return decoded, nil
 }
 
 // ============================================================================
@@ -741,8 +782,10 @@ type gameObject struct {
 	HasName     bool
 	NameID      uint32
 	// Ключи и замки
-	HasKeyID bool
-	KeyID    uint32
+	HasKeyID       bool
+	KeyID          uint32
+	HasLockDiff    bool
+	LockDifficulty uint32
 	// Флаги объекта (obj_flags / FLAGS)
 	HasFlags bool
 	Flags    uint32
@@ -806,6 +849,9 @@ func readField(r *binReader, spec fieldSpec, obj *gameObject) error {
 		case "KEY_KEY_ID", "PORTAL_KEY_ID", "CONTAINER_KEY_ID":
 			obj.HasKeyID = true
 			obj.KeyID = val
+		case "CONTAINER_LOCK_DIFFICULTY", "PORTAL_LOCK_DIFFICULTY":
+			obj.HasLockDiff = true
+			obj.LockDifficulty = val
 		case "FLAGS":
 			obj.HasFlags = true
 			obj.Flags = val
@@ -846,7 +892,11 @@ func readField(r *binReader, spec fieldSpec, obj *gameObject) error {
 			return err
 		}
 		// В формате Arcanum строки содержат завершающий '\0', не входящий в length
-		return r.skip(int(length) + 1)
+		maxInt := uint64(^uint(0) >> 1)
+		if uint64(length) >= maxInt {
+			return fmt.Errorf("слишком большая длина строки в поле %s: %d", spec.name, length)
+		}
+		return r.skip(int(uint64(length) + 1))
 	default:
 		elemSize, err := r.u32()
 		if err != nil {
@@ -1062,14 +1112,30 @@ func parseSecFile(data []byte) (secData, error) {
 		if err != nil {
 			return res, err
 		}
+		if uint64(tileScriptCount) > uint64(r.left()/24) {
+			return res, fmt.Errorf("некорректное количество тайловых скриптов: %d", tileScriptCount)
+		}
 		for i := uint32(0); i < tileScriptCount; i++ {
-			_, _ = r.u32() // nodeFlags
-			tileIdx, _ := r.u32()
-			flags, _ := r.u32()
-			counters, _ := r.u32()
-			scriptID, _ := r.u32()
-			_, err := r.u32() // next ptr
+			if _, err := r.u32(); err != nil { // nodeFlags
+				return res, err
+			}
+			tileIdx, err := r.u32()
 			if err != nil {
+				return res, err
+			}
+			flags, err := r.u32()
+			if err != nil {
+				return res, err
+			}
+			counters, err := r.u32()
+			if err != nil {
+				return res, err
+			}
+			scriptID, err := r.u32()
+			if err != nil {
+				return res, err
+			}
+			if _, err := r.u32(); err != nil { // next ptr
 				return res, err
 			}
 			if scriptID != 0 && isValidID(scriptID) {
@@ -1093,8 +1159,14 @@ func parseSecFile(data []byte) (secData, error) {
 
 	// 2. Скрипт всего сектора (version >= 0xaa0002): 12 байт
 	if version >= 0xaa0002 {
-		flags, _ := r.u32()
-		counters, _ := r.u32()
+		flags, err := r.u32()
+		if err != nil {
+			return res, err
+		}
+		counters, err := r.u32()
+		if err != nil {
+			return res, err
+		}
 		scriptID, err := r.u32()
 		if err != nil {
 			return res, err
@@ -1160,6 +1232,11 @@ func readWorldSector(vfs *VFS, mapName string, sx, sy uint32) (secData, string, 
 	}
 	width := binary.LittleEndian.Uint64(prpData[8:16]) / 64
 	height := binary.LittleEndian.Uint64(prpData[16:24]) / 64
+	maxInt := uint64(^uint(0) >> 1)
+	if width > maxInt/2 {
+		return secData{}, "", false, fmt.Errorf("ширина сектора в terrain.tdf слишком велика: %d", width)
+	}
+	rowBytes := width * 2
 	if uint64(sx) >= width || uint64(sy) >= height {
 		return secData{}, "", false, fmt.Errorf("координаты сектора (%d, %d) выходят за пределы карты (%d x %d)", sx, sy, width, height)
 	}
@@ -1185,6 +1262,9 @@ func readWorldSector(vfs *VFS, mapName string, sx, sy uint32) (secData, string, 
 			if err != nil {
 				return secData{}, "", false, err
 			}
+			if uint64(compSize) > maxInt {
+				return secData{}, "", false, fmt.Errorf("размер сжатой строки terrain.tdf слишком велик: %d", compSize)
+			}
 			compBytes, err := br.bytes(int(compSize))
 			if err != nil {
 				return secData{}, "", false, err
@@ -1196,21 +1276,34 @@ func readWorldSector(vfs *VFS, mapName string, sx, sy uint32) (secData, string, 
 				}
 				row, err = io.ReadAll(zr)
 				_ = zr.Close()
-				if err != nil || uint64(len(row)) < width*2 {
+				if err != nil || uint64(len(row)) < rowBytes {
 					return secData{}, "", false, fmt.Errorf("ошибка распаковки строки terrain.tdf")
 				}
 			}
 		}
 	} else {
-		_ = br.skip(int(uint64(sy) * width * 2))
+		if rowBytes != 0 && uint64(sy) > ^uint64(0)/rowBytes {
+			return secData{}, "", false, fmt.Errorf("смещение строки terrain.tdf переполняет uint64")
+		}
+		skipBytes := uint64(sy) * rowBytes
+		if skipBytes > maxInt {
+			return secData{}, "", false, fmt.Errorf("смещение строки terrain.tdf слишком велико: %d", skipBytes)
+		}
+		if err := br.skip(int(skipBytes)); err != nil {
+			return secData{}, "", false, fmt.Errorf("не удалось пропустить данные до строки %d terrain.tdf: %w", sy, err)
+		}
 		var err error
-		row, err = br.bytes(int(width * 2))
+		row, err = br.bytes(int(rowBytes))
 		if err != nil {
 			return secData{}, "", false, err
 		}
 	}
 
-	tid := uint32(binary.LittleEndian.Uint16(row[sx*2 : sx*2+2]))
+	rowOffset := uint64(sx) * 2
+	if rowOffset > uint64(len(row)) || uint64(len(row))-rowOffset < 2 {
+		return secData{}, "", false, fmt.Errorf("строка terrain.tdf не содержит тайл (%d, %d)", sx, sy)
+	}
+	tid := uint32(binary.LittleEndian.Uint16(row[int(rowOffset) : int(rowOffset)+2]))
 	if tid == 0xFFFF {
 		return secData{}, "", false, fmt.Errorf("ландшафт не определён в точке (%d, %d)", sx, sy)
 	}
@@ -1423,10 +1516,12 @@ func main() {
 	guidFilter := flag.String("guid", "", "Фильтр по GUID НПС (подстрока без учёта регистра или точное совпадение)")
 	itemQuery := flag.String("item", "", "Поиск предмета по названию или ProtoID")
 	keyQuery := flag.String("key", "", "Поиск ключа/замка по названию, описанию из gamekey.mes или KeyID")
+	containerQuery := flag.String("container", "", "Поиск контейнеров по имени, ProtoID, GUID, карте или сектору (формат: map_name:X,Y или map_name:SectorID)")
 	questQuery := flag.String("quest", "", "Поиск квеста по названию или ID")
 	sectorQuery := flag.String("sector", "", "Поиск всех скриптов в секторе (формат: map_name:X,Y или map_name:SectorID)")
 	scriptQuery := flag.String("script", "", "Полный список объектов, привязанных к скрипту (по ScriptID)")
 	dialogQuery := flag.String("dialog", "", "Поиск диалогов по DialogID, имени .dlg-файла или подстроке в репликах")
+	gfQuery := flag.String("gf", "", "Поиск упоминаний глобального флага (gf) или глобальной переменной (gv) по ID (например: -gf 42)")
 	detailsFlag := flag.Bool("details", false, "Показывать скрипты, диалоги и инвентарь найденных NPC")
 	flag.Parse()
 
@@ -1444,7 +1539,9 @@ func main() {
 	descriptions := make(map[uint32]string)
 	for _, mesFile := range []string{
 		"mes/description.mes", "mes/gamedesc.mes",
-		"mes/item_effect.mes", "mes/oname.mes", "oemes/oname.mes",
+		"mes/item_effect.mes", "mes/gameitemeffect.mes", "mes/oname.mes",
+		"oemes/description.mes", "oemes/gamedesc.mes",
+		"oemes/item_effect.mes", "oemes/gameitemeffect.mes", "oemes/oname.mes",
 	} {
 		if data, err := vfs.Read(mesFile); err == nil {
 			for id, text := range parseMessages(data) {
@@ -1454,7 +1551,7 @@ func main() {
 			}
 		}
 	}
-
+	
 	// Загрузка прототипов из .pro файлов
 	protos := make(map[uint32]gameObject)
 	for path := range vfs.files {
@@ -1496,7 +1593,8 @@ func main() {
 	// предметов и не должны использоваться как имя.
 	descName := func(id uint32) string {
 		text := descriptions[id]
-		if strings.HasPrefix(text, "AC:") || strings.Contains(text, "DR:") {
+		if strings.HasPrefix(text, "AC:") || strings.Contains(text, "DR:") ||
+			strings.HasPrefix(text, "D:") {
 			return ""
 		}
 		return text
@@ -1638,7 +1736,13 @@ func main() {
 			}
 		}
 
-		for _, ptr := range mapMobiles {
+		mobileGUIDs := make([]string, 0, len(mapMobiles))
+		for guid := range mapMobiles {
+			mobileGUIDs = append(mobileGUIDs, guid)
+		}
+		sort.Strings(mobileGUIDs)
+		for _, guid := range mobileGUIDs {
+			ptr := mapMobiles[guid]
 			allObjects = append(allObjects, ptr)
 			objectsByGUID[ptr.GUID] = ptr
 		}
@@ -1687,10 +1791,7 @@ func main() {
 			}
 			rawGUID := strings.TrimSpace(line[:colonIdx])
 			attrs := strings.TrimSpace(line[colonIdx+1:])
-			normalizedGUID := rawGUID
-			if strings.HasPrefix(normalizedGUID, "G") {
-				normalizedGUID = "G_" + strings.ReplaceAll(normalizedGUID[2:], "_", "-")
-			}
+			normalizedGUID := normalizePatchGUID(rawGUID)
 			obj, found := objectsByGUID[normalizedGUID]
 			if !found {
 				continue
@@ -1791,6 +1892,13 @@ func main() {
 		return
 	}
 
+	// === Режим поиска контейнеров и тайников ===
+	if *containerQuery != "" {
+		idx := buildContentIndex(vfs, protos, allObjects, objectsByGUID, ownerByItemGUID, resolveName, descName)
+		runContainerSearch(vfs, idx, *containerQuery)
+		return
+	}
+
 	// === Режим поиска квестов ===
 	if *questQuery != "" {
 		idx := buildContentIndex(vfs, protos, allObjects, objectsByGUID, ownerByItemGUID, resolveName, descName)
@@ -1809,6 +1917,13 @@ func main() {
 	if *dialogQuery != "" {
 		idx := buildContentIndex(vfs, protos, allObjects, objectsByGUID, ownerByItemGUID, resolveName, descName)
 		runDialogSearch(vfs, idx, *dialogQuery)
+		return
+	}
+
+	// === Режим поиска глобальных флагов и переменных (-gf) ===
+	if *gfQuery != "" {
+		idx := buildContentIndex(vfs, protos, allObjects, objectsByGUID, ownerByItemGUID, resolveName, descName)
+		runGlobalFlagSearch(vfs, idx, *gfQuery)
 		return
 	}
 

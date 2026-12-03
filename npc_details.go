@@ -67,7 +67,19 @@ const (
 	sctObjHasItemNamed  = 17 // op_value[0] = PrototypeID
 )
 
+// Opcodes глобальных флагов и переменных (Global Flags & Global Variables).
+// Действия SAT_SET_GLOBAL_FLAG / SAT_SET_GLOBAL_VAR применяются в блоках
+// Then/Else; условия SCT_GLOBAL_FLAG / SCT_GLOBAL_VAR — в блоке Condition.
+const (
+	satSetGlobalFlag = 1 // SAT_SET_GLOBAL_FLAG: op_value[0] = FlagID, op_value[1] = State 0/1
+	satSetGlobalVar  = 2 // SAT_SET_GLOBAL_VAR:  op_value[0] = VarID,  op_value[1] = Value
+	sctGlobalFlag    = 1 // SCT_GLOBAL_FLAG:     op_value[0] = FlagID, op_value[1] = State 0/1
+	sctGlobalVar     = 2 // SCT_GLOBAL_VAR:      op_value[0] = VarID,  op_value[1] = Value, op_value[2] = Operator
+)
+
 var actionOpcodeNames = map[uint32]string{
+	1:   "SAT_SET_GLOBAL_FLAG",
+	2:   "SAT_SET_GLOBAL_VAR",
 	4:   "SAT_DIALOG",
 	6:   "SAT_CHANGE_THIS_SCRIPT_TO_SCRIPT",
 	7:   "SAT_CALL_SCRIPT",
@@ -84,6 +96,8 @@ var actionOpcodeNames = map[uint32]string{
 }
 
 var conditionOpcodeNames = map[uint32]string{
+	1:  "SCT_GLOBAL_FLAG",
+	2:  "SCT_GLOBAL_VAR",
 	6:  "SCT_PC_QUEST_STATE",
 	7:  "SCT_GLOBAL_QUEST_STATE",
 	17: "SCT_OBJ_HAS_ITEM_NAMED",
@@ -224,6 +238,40 @@ type dialogQuestMention struct {
 	state       int32
 }
 
+// globalStateScriptMention — упоминание глобального флага (gf) или
+// глобальной переменной (gv) в .scr файле: результат разбора опкодов
+// SAT_SET_GLOBAL_FLAG / SAT_SET_GLOBAL_VAR / SCT_GLOBAL_FLAG /
+// SCT_GLOBAL_VAR. Ключом в contentIndex.globalStateScriptRefs служит
+// targetID (FlagID или VarID), внутри среза элементы различаются по kind.
+type globalStateScriptMention struct {
+	fromFile    string
+	fromID      uint32
+	kind        string // "gf" | "gv"
+	targetID    uint32
+	value       int32
+	opcode      uint32
+	isCondition bool
+}
+
+type globalStateDialogMention struct {
+	dlgPath     string
+	dialogID    uint32
+	lineID      string
+	lineText    string
+	isCondition bool
+	kind        string // "gf" | "gv"
+	targetID    uint32
+	operator    string
+	value       int32
+}
+
+type globalStatePatchMention struct {
+	guid     string
+	kind     string // "gf" | "gv"
+	targetID uint32
+	lineText string
+}
+
 type objectRef struct {
 	VFSPath    string
 	GUID       string
@@ -274,6 +322,13 @@ type contentIndex struct {
 	invenSourcesBuy    map[uint32]string
 	keyNames           map[uint32]string
 	dynamicNamesByGUID map[string][]string
+
+	// Упоминания глобальных флагов (gf) и переменных (gv): ключом служит
+	// ID флага/переменной (targetID), внутри среза элементы фильтруются
+	// по полю kind ("gf" или "gv") при выводе.
+	globalStateScriptRefs map[uint32][]globalStateScriptMention
+	globalStateDialogRefs map[uint32][]globalStateDialogMention
+	globalStatePatchRefs  map[uint32][]globalStatePatchMention
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +336,8 @@ type contentIndex struct {
 // ---------------------------------------------------------------------------
 
 func parseScrFile(data []byte, scrPath string, scriptID uint32) (
-	scriptCalls []scriptEdge, dialogCalls []dialogEdge, itemMentions []itemEdge, questMentions []questScriptMention, description string) {
+	scriptCalls []scriptEdge, dialogCalls []dialogEdge, itemMentions []itemEdge,
+	questMentions []questScriptMention, globalStateMentions []globalStateScriptMention, description string) {
 
 	const headerSize = 64
 	const recordSize = 132
@@ -401,6 +457,46 @@ func parseScrFile(data []byte, scrPath string, scriptID uint32) (
 						opcode: opcode, isCondition: true,
 					})
 				}
+
+			case !isCondition && opcode == satSetGlobalFlag:
+				flagID := readVal(0)
+				if isValidID(flagID) {
+					globalStateMentions = append(globalStateMentions, globalStateScriptMention{
+						fromFile: scrPath, fromID: scriptID,
+						kind: "gf", targetID: flagID, value: int32(readVal(1)),
+						opcode: opcode, isCondition: false,
+					})
+				}
+
+			case !isCondition && opcode == satSetGlobalVar:
+				varID := readVal(0)
+				if isValidID(varID) {
+					globalStateMentions = append(globalStateMentions, globalStateScriptMention{
+						fromFile: scrPath, fromID: scriptID,
+						kind: "gv", targetID: varID, value: int32(readVal(1)),
+						opcode: opcode, isCondition: false,
+					})
+				}
+
+			case isCondition && opcode == sctGlobalFlag:
+				flagID := readVal(0)
+				if isValidID(flagID) {
+					globalStateMentions = append(globalStateMentions, globalStateScriptMention{
+						fromFile: scrPath, fromID: scriptID,
+						kind: "gf", targetID: flagID, value: int32(readVal(1)),
+						opcode: opcode, isCondition: true,
+					})
+				}
+
+			case isCondition && opcode == sctGlobalVar:
+				varID := readVal(0)
+				if isValidID(varID) {
+					globalStateMentions = append(globalStateMentions, globalStateScriptMention{
+						fromFile: scrPath, fromID: scriptID,
+						kind: "gv", targetID: varID, value: int32(readVal(1)),
+						opcode: opcode, isCondition: true,
+					})
+				}
 			}
 		}
 	}
@@ -516,17 +612,20 @@ func buildContentIndex(vfs *VFS, protos map[uint32]gameObject,
 			itemMentions: make(map[uint32][]itemEdge),
 			removeCalls:  make(map[uint32][]scriptEdge),
 		},
-		objectsByScriptID:  make(map[uint32][]objectRef),
-		protoFileByID:      make(map[uint32]string),
-		callersByDialogID:  make(map[uint32][]dialogEdge),
-		speechByDialogID:   make(map[uint32][]string),
-		rulesProtoMentions: make(map[uint32][]mesMention),
-		questDescriptions:  make(map[uint32]string),
-		questScriptRefs:    make(map[uint32][]questScriptMention),
-		dialogQuestRefs:    make(map[uint32][]dialogQuestMention),
-		invenSourcesBuy:    make(map[uint32]string),
-		keyNames:           make(map[uint32]string),
-		dynamicNamesByGUID: make(map[string][]string),
+		objectsByScriptID:     make(map[uint32][]objectRef),
+		protoFileByID:         make(map[uint32]string),
+		callersByDialogID:     make(map[uint32][]dialogEdge),
+		speechByDialogID:      make(map[uint32][]string),
+		rulesProtoMentions:    make(map[uint32][]mesMention),
+		questDescriptions:     make(map[uint32]string),
+		questScriptRefs:       make(map[uint32][]questScriptMention),
+		dialogQuestRefs:       make(map[uint32][]dialogQuestMention),
+		invenSourcesBuy:       make(map[uint32]string),
+		keyNames:              make(map[uint32]string),
+		dynamicNamesByGUID:    make(map[string][]string),
+		globalStateScriptRefs: make(map[uint32][]globalStateScriptMention),
+		globalStateDialogRefs: make(map[uint32][]globalStateDialogMention),
+		globalStatePatchRefs:  make(map[uint32][]globalStatePatchMention),
 	}
 
 	// 1. Индекс .scr и .dlg путей
@@ -549,7 +648,7 @@ func buildContentIndex(vfs *VFS, protos map[uint32]gameObject,
 		if err != nil {
 			continue
 		}
-		calls, dlgCalls, itemEdges, questEdges, desc := parseScrFile(data, scrPath, scriptID)
+		calls, dlgCalls, itemEdges, questEdges, globalEdges, desc := parseScrFile(data, scrPath, scriptID)
 		if desc != "" {
 			idx.scriptDescs[scriptID] = desc
 		}
@@ -571,6 +670,9 @@ func buildContentIndex(vfs *VFS, protos map[uint32]gameObject,
 		}
 		for _, qe := range questEdges {
 			idx.questScriptRefs[qe.questID] = append(idx.questScriptRefs[qe.questID], qe)
+		}
+		for _, ge := range globalEdges {
+			idx.globalStateScriptRefs[ge.targetID] = append(idx.globalStateScriptRefs[ge.targetID], ge)
 		}
 	}
 
@@ -726,6 +828,24 @@ func buildContentIndex(vfs *VFS, protos map[uint32]gameObject,
 		}
 	}
 
+	// 9b. Сканирование .dlg файлов на упоминания глобальных флагов (gf)
+	// и глобальных переменных (gv). Распознаются как раздельные, так и
+	// слитные формы (gf 42 == 1, gf42 != 0, gv 5 += 10 и т. п.).
+	for dlgID, dlgPath := range idx.dialogs {
+		if data, err := vfs.Read(dlgPath); err == nil {
+			scanDialogForGlobalState(data, dlgPath, dlgID, idx.globalStateDialogRefs)
+		}
+	}
+
+	// 9c. Сканирование rules/map.patch на упоминания глобальных флагов и
+	// переменных в директивах патча. Каждая строка патча вида
+	// "GUID: <attrs>" сканируется на токены gf/gv/global_flag/global_var;
+	// найденные упоминания сохраняются с привязкой к GUID и полным текстом
+	// директивы.
+	if patchData, err := vfs.Read("rules/map.patch"); err == nil {
+		scanMapPatchForGlobalState(patchData, idx.globalStatePatchRefs)
+	}
+
 	// 10. Сканирование .dlg файлов на команды kn/known_name для
 	// динамических имён NPC. Многие сюжетные персонажи заспавнены на
 	// карте под общим именем (например "Unique NPC"), а настоящее имя
@@ -775,20 +895,14 @@ func buildContentIndex(vfs *VFS, protos map[uint32]gameObject,
 			}
 			// Транзитивная привязка: скрипты, вызывающие этот диалог
 			// (satDialog), затем NPC с этими скриптами.
-			if callers, ok := idx.callersByDialogID[dlgID]; ok {
-				callerScripts := make(map[uint32]bool)
-				for _, ce := range callers {
-					callerScripts[ce.fromID] = true
-				}
-				for sid := range callerScripts {
-					if refs, ok := idx.objectsByScriptID[sid]; ok {
-						for _, ref := range refs {
-							if ref.ObjType != 16 {
-								continue
-							}
-							if ref.HasGUID && ref.GUID != "" {
-								linkedGUIDs[ref.GUID] = true
-							}
+			for sid := range idx.relatedScriptsForDialog(dlgID) {
+				if refs, ok := idx.objectsByScriptID[sid]; ok {
+					for _, ref := range refs {
+						if ref.ObjType != 16 {
+							continue
+						}
+						if ref.HasGUID && ref.GUID != "" {
+							linkedGUIDs[ref.GUID] = true
 						}
 					}
 				}
@@ -1004,6 +1118,225 @@ func extractNameRefs(text string) []uint32 {
 	return refs
 }
 
+// globalStateRef — распознанное упоминание глобального флага или переменной
+// в тексте условий/эффектов диалога или в директиве rules/map.patch.
+type globalStateRef struct {
+	kind     string // "gf" | "gv"
+	targetID uint32
+	operator string // "==", "!=", ">=", "<=", ">", "<", "=", "+=", "-=" или ""
+	value    int32
+}
+
+// extractGlobalStateRefs извлекает упоминания глобальных флагов (gf) и
+// глобальных переменных (gv) из текста условий/эффектов реплики диалога.
+// Текст разделяется на инструкции по ';', '\n', '\r'; запятые внутри
+// инструкции трактуются как пробелы. Распознаются как раздельные, так и
+// слитные формы записи:
+//
+//   - "gf 42 == 1", "gf 42 != 0", "gf 42 1", "gf 42 = 1"
+//   - "gf42 == 1", "gf42 1"
+//   - "gv 5 == 100", "gv 5 += 10", "gv 5 -= 5", "gv 5 30"
+//   - "gv5 == 30", "gv5 30"
+//   - "global_flag 42 1", "global_var 5 30"
+//
+// Возвращается один globalStateRef на каждое распознанное упоминание.
+func extractGlobalStateRefs(text string) []globalStateRef {
+	var refs []globalStateRef
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool {
+		return r == ';' || r == '\n' || r == '\r'
+	}) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		refs = append(refs, parseGlobalStateStatement(part)...)
+	}
+	return refs
+}
+
+// parseGlobalStateStatement разбирает одну инструкцию (без разделителей
+// ';' и '\n') и возвращает все упоминания gf/gv в ней. Поддерживаются
+// префиксы {DQ}gf{DQ}/{DQ}gv{DQ} и их развёрнутые формы {DQ}global_flag{DQ}/{DQ}global_var{DQ},
+// записанные как слитно с числом ({DQ}gf42{DQ}), так и раздельно ({DQ}gf 42{DQ}).
+// Точные совпадения ({DQ}gf{DQ}, {DQ}gv{DQ}, {DQ}global_flag{DQ}, {DQ}global_var{DQ}) проверяются
+// ПЕРЕД префиксными, чтобы корректно обработать случай, когда ID указан
+// отдельным токеном.
+func parseGlobalStateStatement(stmt string) []globalStateRef {
+	stmt = strings.ReplaceAll(stmt, ",", " ")
+	// Обработка слитной записи операторов без пробелов вокруг
+	// (например gf42==1, gv5>=10, gf 42=1): перед токенизацией
+	// обрамляем каждый оператор пробелами с обеих сторон, чтобы
+	// strings.Fields корректно разбивал "gf42==1" на
+	// ["gf42", "==", "1"].
+	//
+	// Простая последовательная замена strings.ReplaceAll НЕ работает:
+	// замена "=" на " = " разбивает уже обрамлённое " == "
+	// на "  =  =  ", превращая оператор "==" в два отдельных
+	// "=". Поэтому используется двухфазная схема с
+	// сентинель-маркерами: на первой фазе каждый оператор заменяется
+	// на уникальный непечатаемый маркер, окружённый пробелами; на
+	// второй фазе маркеры восстанавливаются обратно в операторы.
+	// Маркеры не содержат символов операторов, поэтому перекрытие
+	// невозможно. Двухсимвольные операторы обрабатываются ПЕРВЫМИ,
+	// но из-за маркеров порядок внутри фазы уже не критичен.
+	opSentinels := []struct{ op, sent string }{
+		{"==", "\x01"}, {"!=", "\x02"},
+		{">=", "\x03"}, {"<=", "\x04"},
+		{"+=", "\x05"}, {"-=", "\x06"},
+		{">", "\x07"}, {"<", "\x08"},
+		{"=", "\x09"},
+	}
+	for _, e := range opSentinels {
+		stmt = strings.ReplaceAll(stmt, e.op, " "+e.sent+" ")
+	}
+	for _, e := range opSentinels {
+		stmt = strings.ReplaceAll(stmt, e.sent, e.op)
+	}
+	tokens := strings.Fields(stmt)
+	var refs []globalStateRef
+	for i := 0; i < len(tokens); i++ {
+		tokLower := strings.ToLower(tokens[i])
+		var kind, idStr string
+		consumedID := 0
+		switch {
+		case tokLower == "gf" || tokLower == "global_flag":
+			kind = "gf"
+			if i+1 < len(tokens) {
+				idStr = tokens[i+1]
+				consumedID = 2
+			}
+		case tokLower == "gv" || tokLower == "global_var":
+			kind = "gv"
+			if i+1 < len(tokens) {
+				idStr = tokens[i+1]
+				consumedID = 2
+			}
+		// Слитная запись: префикс должен непосредственно
+		// продолжаться цифрой 0-9 (gf42, gv5), иначе это случайное
+		// слово (например, переменная "g_offset") и его нужно
+		// пропустить. Развёрнутые формы global_flag/global_var
+		// требуют цифры сразу после префикса по той же причине.
+		case len(tokLower) > 2 && strings.HasPrefix(tokLower, "gf") &&
+			tokLower[2] >= '0' && tokLower[2] <= '9':
+			kind = "gf"
+			idStr = tokens[i][2:]
+			consumedID = 1
+		case len(tokLower) > 2 && strings.HasPrefix(tokLower, "gv") &&
+			tokLower[2] >= '0' && tokLower[2] <= '9':
+			kind = "gv"
+			idStr = tokens[i][2:]
+			consumedID = 1
+		case len(tokLower) > len("global_flag") && strings.HasPrefix(tokLower, "global_flag") &&
+			tokLower[len("global_flag")] >= '0' && tokLower[len("global_flag")] <= '9':
+			kind = "gf"
+			idStr = tokens[i][len("global_flag"):]
+			consumedID = 1
+		case len(tokLower) > len("global_var") && strings.HasPrefix(tokLower, "global_var") &&
+			tokLower[len("global_var")] >= '0' && tokLower[len("global_var")] <= '9':
+			kind = "gv"
+			idStr = tokens[i][len("global_var"):]
+			consumedID = 1
+		default:
+			continue
+		}
+		if kind == "" || idStr == "" {
+			continue
+		}
+		idStr = strings.TrimPrefix(idStr, "#")
+		id, err := strconv.ParseUint(idStr, 10, 32)
+		if err != nil {
+			continue
+		}
+		op, val, opConsumed := readGlobalStateOpVal(tokens[i+consumedID:])
+		refs = append(refs, globalStateRef{
+			kind: kind, targetID: uint32(id),
+			operator: op, value: val,
+		})
+		i += consumedID + opConsumed - 1
+	}
+	return refs
+}
+
+// readGlobalStateOpVal читает пару {DQ}оператор значение{DQ} или одиночное
+// значение из начала среза токенов. Возвращает оператор, значение и
+// количество потреблённых токенов.
+func readGlobalStateOpVal(tokens []string) (string, int32, int) {
+	if len(tokens) < 1 {
+		return "", 0, 0
+	}
+	switch tokens[0] {
+	case "==", "!=", ">=", "<=", ">", "<", "=", "+=", "-=":
+		if len(tokens) >= 2 {
+			if v, err := strconv.ParseInt(tokens[1], 10, 32); err == nil {
+				return tokens[0], int32(v), 2
+			}
+		}
+		return tokens[0], 0, 1
+	}
+	if v, err := strconv.ParseInt(tokens[0], 10, 32); err == nil {
+		return "", int32(v), 1
+	}
+	return "", 0, 0
+}
+
+// scanDialogForGlobalState сканирует реплики диалога на упоминания
+// глобальных флагов (gf) и глобальных переменных (gv) в условиях и
+// эффектах. Найденные упоминания сохраняются в refs с ключом targetID.
+func scanDialogForGlobalState(data []byte, dlgPath string, dlgID uint32, refs map[uint32][]globalStateDialogMention) {
+	for _, line := range parseDialog(data) {
+		lineText := line.TextMale
+		if lineText == "" {
+			lineText = line.TextFemale
+		}
+		for _, r := range extractGlobalStateRefs(line.Conditions) {
+			refs[r.targetID] = append(refs[r.targetID], globalStateDialogMention{
+				dlgPath: dlgPath, dialogID: dlgID, lineID: line.ID,
+				lineText: lineText, isCondition: true,
+				kind: r.kind, targetID: r.targetID,
+				operator: r.operator, value: r.value,
+			})
+		}
+		for _, r := range extractGlobalStateRefs(line.Effects) {
+			refs[r.targetID] = append(refs[r.targetID], globalStateDialogMention{
+				dlgPath: dlgPath, dialogID: dlgID, lineID: line.ID,
+				lineText: lineText, isCondition: false,
+				kind: r.kind, targetID: r.targetID,
+				operator: r.operator, value: r.value,
+			})
+		}
+	}
+}
+
+// scanMapPatchForGlobalState сканирует rules/map.patch на строки, содержащие
+// упоминания глобальных флагов (gf/global_flag) или переменных (gv/global_var).
+// Каждая строка патча имеет форму {DQ}GUID: <attrs>{DQ}; GUID нормализуется к
+// каноническому виду G_xxxxxxxx-xxxx-... (с дефисами), а полная строка
+// сохраняется в lineText.
+func scanMapPatchForGlobalState(data []byte, refs map[uint32][]globalStatePatchMention) {
+	text := cp1252ToUTF8(data)
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		colonIdx := strings.Index(line, ":")
+		if colonIdx < 0 {
+			continue
+		}
+		rawGUID := strings.TrimSpace(line[:colonIdx])
+		attrs := strings.TrimSpace(line[colonIdx+1:])
+		normalizedGUID := normalizePatchGUID(rawGUID)
+		for _, r := range extractGlobalStateRefs(attrs) {
+			refs[r.targetID] = append(refs[r.targetID], globalStatePatchMention{
+				guid:     normalizedGUID,
+				kind:     r.kind,
+				targetID: r.targetID,
+				lineText: line,
+			})
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 7. ОБХОД ГРАФА И СБОР ДЕТАЛЕЙ NPC
 // ---------------------------------------------------------------------------
@@ -1117,6 +1450,21 @@ func (idx *contentIndex) bfsReverse(startIDs []uint32) map[uint32][]uint32 {
 		}
 	}
 	return visited
+}
+
+// relatedScriptsForDialog возвращает сам диалог, скрипты, непосредственно
+// вызывающие его через SAT_DIALOG, и всех транзитивных вызывающих скриптов.
+func (idx *contentIndex) relatedScriptsForDialog(dlgID uint32) map[uint32]bool {
+	startIDs := []uint32{dlgID}
+	for _, edge := range idx.callersByDialogID[dlgID] {
+		startIDs = append(startIDs, edge.fromID)
+	}
+
+	related := make(map[uint32]bool)
+	for sid := range idx.bfsReverse(startIDs) {
+		related[sid] = true
+	}
+	return related
 }
 
 func (idx *contentIndex) inspectNPC(vfs *VFS, npc gameObject) npcDetails {
@@ -2432,17 +2780,7 @@ func runQuestSearch(vfs *VFS, idx *contentIndex, query string) {
 			for dlgID := range dialogIDs {
 				// Сбор скриптов, связанных с этим диалогом: сам диалог как
 				// ScriptID, прямые вызывающие и транзитивные вызывающие.
-				relatedScripts := make(map[uint32]bool)
-				relatedScripts[dlgID] = true
-				if callers, ok := idx.callersByDialogID[dlgID]; ok {
-					for _, ce := range callers {
-						relatedScripts[ce.fromID] = true
-					}
-				}
-				reversePaths := idx.bfsReverse([]uint32{dlgID})
-				for sid := range reversePaths {
-					relatedScripts[sid] = true
-				}
+				relatedScripts := idx.relatedScriptsForDialog(dlgID)
 				for sid := range relatedScripts {
 					refs, ok := idx.objectsByScriptID[sid]
 					if !ok {
@@ -2604,17 +2942,7 @@ func runDialogSearch(vfs *VFS, idx *contentIndex, query string) {
 
 		// Привязанные NPC и вызывающие скрипты.
 		npcRefs := make(map[string]bool)
-		relatedScripts := make(map[uint32]bool)
-		relatedScripts[m.dialogID] = true
-		if callers, ok := idx.callersByDialogID[m.dialogID]; ok {
-			for _, ce := range callers {
-				relatedScripts[ce.fromID] = true
-			}
-		}
-		reversePaths := idx.bfsReverse([]uint32{m.dialogID})
-		for sid := range reversePaths {
-			relatedScripts[sid] = true
-		}
+		relatedScripts := idx.relatedScriptsForDialog(m.dialogID)
 
 		for sid := range relatedScripts {
 			refs, ok := idx.objectsByScriptID[sid]
@@ -3242,5 +3570,745 @@ func runSectorScriptSearch(vfs *VFS, idx *contentIndex, query string) {
 		}
 	} else {
 		fmt.Println("\nОбъекты сектора без скриптов: отсутствуют")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 13. РЕЖИМ ПОИСКА ГЛОБАЛЬНЫХ ФЛАГОВ И ПЕРЕМЕННЫХ (-gf)
+// ---------------------------------------------------------------------------
+
+// parseGlobalStateQuery разбирает аргумент флага -gf и определяет, какие
+// секции (Global Flag и/или Global Variable) нужно вывести, а также ID цели.
+//
+// Поддерживаемые форматы:
+//   - "42" или "#42"     — искать совпадения и среди gf, и среди gv;
+//   - "gf42" или "gf 42" — фильтровать строго по глобальному флагу;
+//   - "gv42" или "gv 42" — фильтровать строго по глобальной переменной.
+func parseGlobalStateQuery(query string) (showGF, showGV bool, targetID uint32, ok bool) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return false, false, 0, false
+	}
+	lower := strings.ToLower(q)
+	switch {
+	case strings.HasPrefix(lower, "gf"):
+		rest := strings.TrimSpace(q[2:])
+		rest = strings.TrimPrefix(rest, "#")
+		if id, err := strconv.ParseUint(rest, 10, 32); err == nil {
+			return true, false, uint32(id), true
+		}
+	case strings.HasPrefix(lower, "gv"):
+		rest := strings.TrimSpace(q[2:])
+		rest = strings.TrimPrefix(rest, "#")
+		if id, err := strconv.ParseUint(rest, 10, 32); err == nil {
+			return false, true, uint32(id), true
+		}
+	default:
+		rest := strings.TrimPrefix(q, "#")
+		rest = strings.TrimSpace(rest)
+		if id, err := strconv.ParseUint(rest, 10, 32); err == nil {
+			return true, true, uint32(id), true
+		}
+	}
+	return false, false, 0, false
+}
+
+// runGlobalFlagSearch выполняет поиск упоминаний глобального флага (gf) и/или
+// глобальной переменной (gv) по ID. Выводит раздельные секции для gf и gv,
+// внутри каждой — упоминания в скриптах, диалогах, rules/map.patch и список
+// привязанных объектов/NPC с цепочками привязки.
+func runGlobalFlagSearch(vfs *VFS, idx *contentIndex, query string) {
+	q := strings.TrimSpace(query)
+	fmt.Printf("\nПоиск глобальных флагов/переменных: \"%s\"\n", q)
+	fmt.Println(strings.Repeat("-", 90))
+
+	showGF, showGV, targetID, ok := parseGlobalStateQuery(q)
+	if !ok {
+		fmt.Println("Некорректный запрос. Используйте формат:")
+		fmt.Println("  -gf 42        — поиск и по gf, и по gv с ID 42")
+		fmt.Println("  -gf #42       — то же самое с префиксом #")
+		fmt.Println("  -gf gf42      — строго по глобальному флагу #42")
+		fmt.Println("  -gf gv 42     — строго по глобальной переменной #42")
+		return
+	}
+
+	if showGF {
+		printGlobalStateSection(vfs, idx, "gf", targetID)
+	}
+	if showGV {
+		printGlobalStateSection(vfs, idx, "gv", targetID)
+	}
+}
+
+// printGlobalStateSection выводит одну секцию (gf или gv) для заданного ID.
+func printGlobalStateSection(vfs *VFS, idx *contentIndex, kind string, targetID uint32) {
+	var kindTitle, kindWord string
+	if kind == "gf" {
+		kindTitle = "Global Flag"
+		kindWord = "флага"
+	} else {
+		kindTitle = "Global Variable"
+		kindWord = "переменной"
+	}
+	fmt.Printf("\n=== %s (%s #%d) ===\n", kindTitle, kind, targetID)
+
+	// 1. Упоминания в скриптах (.scr)
+	var scriptMentions []globalStateScriptMention
+	for _, m := range idx.globalStateScriptRefs[targetID] {
+		if m.kind == kind {
+			scriptMentions = append(scriptMentions, m)
+		}
+	}
+	if len(scriptMentions) > 0 {
+		fmt.Printf("\n  Упоминания в скриптах (%d):\n", len(scriptMentions))
+		seen := make(map[string]bool)
+		for _, m := range scriptMentions {
+			key := m.fromFile + "|" + opcodeName(m.opcode, m.isCondition) + "|" +
+				strconv.FormatBool(m.isCondition) + "|" + strconv.Itoa(int(m.value))
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			blk := "Then/Else"
+			if m.isCondition {
+				blk = "Condition"
+			}
+			fmt.Printf("    • %s%s (%s, блок %s, значение %d, ScriptID #%d)\n",
+				m.fromFile, dSrc(vfs, m.fromFile), opcodeName(m.opcode, m.isCondition),
+				blk, m.value, m.fromID)
+		}
+	} else {
+		fmt.Printf("\n  Упоминания %s в скриптах: не найдены\n", kindWord)
+	}
+
+	// 2. Упоминания в диалогах (.dlg)
+	var dialogMentions []globalStateDialogMention
+	for _, m := range idx.globalStateDialogRefs[targetID] {
+		if m.kind == kind {
+			dialogMentions = append(dialogMentions, m)
+		}
+	}
+	if len(dialogMentions) > 0 {
+		fmt.Printf("\n  Упоминания в диалогах (%d):\n", len(dialogMentions))
+		seen := make(map[string]bool)
+		for _, m := range dialogMentions {
+			key := m.dlgPath + "|" + m.lineID + "|" +
+				strconv.FormatBool(m.isCondition) + "|" +
+				m.operator + "|" + strconv.Itoa(int(m.value))
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			blk := "Эффект"
+			if m.isCondition {
+				blk = "Условие"
+			}
+			lineText := strings.ReplaceAll(m.lineText, "\n", " ")
+			if len([]rune(lineText)) > 80 {
+				lineText = string([]rune(lineText)[:80]) + "..."
+			}
+			opStr := ""
+			if m.operator != "" {
+				opStr = fmt.Sprintf(", %s %d", m.operator, m.value)
+			} else {
+				opStr = fmt.Sprintf(", значение %d", m.value)
+			}
+			fmt.Printf("    • %s%s (DialogID #%d, реплика %s, %s%s)\n",
+				m.dlgPath, dSrc(vfs, m.dlgPath), m.dialogID, m.lineID, blk, opStr)
+			if lineText != "" {
+				fmt.Printf("      └─ «%s»\n", lineText)
+			}
+		}
+	} else {
+		fmt.Printf("\n  Упоминания %s в диалогах: не найдены\n", kindWord)
+	}
+
+	// 3. Упоминания в rules/map.patch
+	var patchMentions []globalStatePatchMention
+	for _, m := range idx.globalStatePatchRefs[targetID] {
+		if m.kind == kind {
+			patchMentions = append(patchMentions, m)
+		}
+	}
+	if len(patchMentions) > 0 {
+		fmt.Printf("\n  Упоминания в rules/map.patch (%d):\n", len(patchMentions))
+		seen := make(map[string]bool)
+		for _, m := range patchMentions {
+			key := m.guid + "|" + m.lineText
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			objName := ""
+			if obj, ok := idx.objectsByGUID[m.guid]; ok && idx.resolveName != nil {
+				objName = idx.resolveName(*obj)
+			}
+			guidLine := m.guid
+			if objName != "" {
+				guidLine += fmt.Sprintf(" (%s)", objName)
+			}
+			fmt.Printf("    • GUID: %s\n", guidLine)
+			lineTrim := m.lineText
+			if len([]rune(lineTrim)) > 120 {
+				lineTrim = string([]rune(lineTrim)[:120]) + "..."
+			}
+			fmt.Printf("      └─ %s\n", lineTrim)
+		}
+	} else {
+		fmt.Printf("\n  Упоминания %s в rules/map.patch: не найдены\n", kindWord)
+	}
+
+	// 4. Привязанные объекты и NPC (любого типа, не только NPC).
+	// Собираем все ScriptID из упоминаний в скриптах и все DialogID из
+	// упоминаний в диалогах, затем ищем объекты через objectsByScriptID,
+	// callersByDialogID и транзитивный обратный обход bfsReverse.
+	relatedScripts := make(map[uint32]bool)
+	relatedDialogs := make(map[uint32]bool)
+	for _, m := range scriptMentions {
+		relatedScripts[m.fromID] = true
+	}
+	for _, m := range dialogMentions {
+		relatedDialogs[m.dialogID] = true
+	}
+	// Транзитивный обратный обход для всех ScriptID, прямо
+	// упомянутых в скриптах: находим родительские/вызывающие
+	// скрипты в цепочке вызовов (satCallScript, satChangeScript и
+	// др.), чтобы объекты, привязанные к ним, тоже попали в вывод.
+	if len(scriptMentions) > 0 {
+		scriptStartIDs := make([]uint32, 0, len(relatedScripts))
+		for sid := range relatedScripts {
+			scriptStartIDs = append(scriptStartIDs, sid)
+		}
+		reversePaths := idx.bfsReverse(scriptStartIDs)
+		for sid := range reversePaths {
+			relatedScripts[sid] = true
+		}
+	}
+	for dlgID := range relatedDialogs {
+		for sid := range idx.relatedScriptsForDialog(dlgID) {
+			relatedScripts[sid] = true
+		}
+	}
+
+	type globalStateAttachment struct {
+		ref       objectRef
+		viaScript uint32
+		viaDialog bool
+	}
+	var attachments []globalStateAttachment
+	printed := make(map[string]bool)
+	for sid := range relatedScripts {
+		refs, ok := idx.objectsByScriptID[sid]
+		if !ok {
+			continue
+		}
+		isDialog := relatedDialogs[sid]
+		for _, ref := range refs {
+			key := ref.VFSPath + "|" + ref.GUID + "|" +
+				strconv.FormatUint(uint64(sid), 10) + "|" +
+				strconv.FormatUint(uint64(ref.ScriptSlot), 10)
+			if printed[key] {
+				continue
+			}
+			printed[key] = true
+			attachments = append(attachments, globalStateAttachment{
+				ref:       ref,
+				viaScript: sid,
+				viaDialog: isDialog,
+			})
+		}
+	}
+	sort.Slice(attachments, func(i, j int) bool {
+		a, b := attachments[i].ref, attachments[j].ref
+		if a.GUID != b.GUID {
+			return a.GUID < b.GUID
+		}
+		if a.VFSPath != b.VFSPath {
+			return a.VFSPath < b.VFSPath
+		}
+		return a.ScriptSlot < b.ScriptSlot
+	})
+
+	if len(attachments) > 0 {
+		fmt.Printf("\n  Привязанные объекты и NPC (%d):\n", len(attachments))
+		for _, at := range attachments {
+			ref := at.ref
+			var objName, objMap string
+			var secX, secY uint32
+			if ref.HasGUID && ref.GUID != "" {
+				if obj, ok := idx.objectsByGUID[ref.GUID]; ok && idx.resolveName != nil {
+					objName = idx.resolveName(*obj)
+					objMap = obj.MapName
+					secX = obj.LocationX / 64
+					secY = obj.LocationY / 64
+				}
+			}
+			if objName == "" {
+				if proto, ok := idx.protosByID[ref.ProtoID]; ok && idx.resolveName != nil {
+					objName = idx.resolveName(proto) + " [прототип]"
+				} else {
+					objName = fmt.Sprintf("Proto #%d", ref.ProtoID)
+				}
+			}
+			slotName := fmt.Sprintf("SLOT_%d", ref.ScriptSlot)
+			if int(ref.ScriptSlot) < len(attachmentNames) {
+				slotName = attachmentNames[ref.ScriptSlot]
+			}
+			origin := ""
+			if ref.Inherited {
+				origin = " [прототип]"
+			}
+			fmt.Printf("    • %s — %s (Proto #%d", objName, ref.TypeName, ref.ProtoID)
+			if ref.HasGUID && ref.GUID != "" {
+				fmt.Printf(", GUID: %s", ref.GUID)
+			}
+			if objMap != "" {
+				fmt.Printf(", карта: %s, сектор: (%d, %d)", objMap, secX, secY)
+			}
+			fmt.Printf(", Slot %d (%s)%s)\n", ref.ScriptSlot, slotName, origin)
+			if at.viaDialog {
+				dlgPath := idx.dialogs[at.viaScript]
+				if dlgPath == "" {
+					dlgPath = fmt.Sprintf("<.dlg #%d не найден>", at.viaScript)
+				}
+				fmt.Printf("      └─ через диалог %s%s (DialogID #%d)\n",
+					dlgPath, dSrc(vfs, dlgPath), at.viaScript)
+			} else {
+				scrPath := idx.scripts[at.viaScript]
+				if scrPath == "" {
+					scrPath = fmt.Sprintf("<.scr #%d не найден>", at.viaScript)
+				}
+				fmt.Printf("      └─ через скрипт %s%s (ScriptID #%d)\n",
+					scrPath, dSrc(vfs, scrPath), at.viaScript)
+			}
+		}
+	} else {
+		fmt.Printf("\n  Привязанные объекты и NPC: не найдены\n")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 14. РЕЖИМ ПОИСКА КОНТЕЙНЕРОВ И ТАЙНИКОВ (-container)
+// ---------------------------------------------------------------------------
+
+// effectiveObjectKeyID возвращает KeyID экземпляра или его .pro-прототипа.
+func effectiveObjectKeyID(obj gameObject, protos map[uint32]gameObject) (uint32, bool) {
+	if obj.HasKeyID {
+		return obj.KeyID, true
+	}
+	if proto, ok := protos[obj.PrototypeID]; ok && proto.HasKeyID {
+		return proto.KeyID, true
+	}
+	return 0, false
+}
+
+// effectiveObjectLockDifficulty возвращает сложность замка с учётом наследования.
+func effectiveObjectLockDifficulty(obj gameObject, protos map[uint32]gameObject) (uint32, bool) {
+	if obj.HasLockDiff {
+		return obj.LockDifficulty, true
+	}
+	if proto, ok := protos[obj.PrototypeID]; ok && proto.HasLockDiff {
+		return proto.LockDifficulty, true
+	}
+	return 0, false
+}
+
+// effectiveObjectInventorySource возвращает InvenSource экземпляра или прототипа.
+func effectiveObjectInventorySource(obj gameObject, protos map[uint32]gameObject) (uint32, bool) {
+	if obj.HasInvSource {
+		return obj.InventorySource, true
+	}
+	if proto, ok := protos[obj.PrototypeID]; ok && proto.HasInvSource {
+		return proto.InventorySource, true
+	}
+	return 0, false
+}
+
+func containerObjectName(idx *contentIndex, obj gameObject) string {
+	if idx.resolveName != nil {
+		if name := strings.TrimSpace(idx.resolveName(obj)); name != "" {
+			return name
+		}
+	}
+	return fmt.Sprintf("<без имени, Proto #%d>", obj.PrototypeID)
+}
+
+func printContainerScripts(vfs *VFS, idx *contentIndex, obj gameObject, heading string) {
+	scripts := resolveObjectScripts(obj, idx.protosByID, idx, vfs)
+	if len(scripts) == 0 {
+		return
+	}
+	fmt.Printf("\n  %s:\n", heading)
+	for _, script := range scripts {
+		origin := ""
+		if script.Inherited {
+			origin = " [из прототипа]"
+		}
+		path := script.ScriptFile
+		if path == "" {
+			path = fmt.Sprintf("<.scr #%d не найден>", script.ScriptID)
+		}
+		fmt.Printf("    • %-26s (#%d) -> %s%s%s\n",
+			script.EventName, script.ScriptID, path, dSrc(vfs, script.ScriptFile), origin)
+		if desc := idx.scriptDescs[script.ScriptID]; desc != "" {
+			desc = strings.TrimSpace(desc)
+			if len([]rune(desc)) > 100 {
+				desc = string([]rune(desc)[:100]) + "..."
+			}
+			fmt.Printf("      └─ Описание: \"%s\"\n", desc)
+		}
+	}
+}
+
+func printContainerKeyLocations(idx *contentIndex, keyID uint32) {
+	type keyLocation struct {
+		obj   *gameObject
+		name  string
+		owner *gameObject
+	}
+	var keys []keyLocation
+	seen := make(map[string]bool)
+	for _, item := range idx.allObjects {
+		if item == nil || item.Prototype || item.ObjectType != 11 {
+			continue
+		}
+		itemKeyID, hasKeyID := effectiveObjectKeyID(*item, idx.protosByID)
+		if !hasKeyID || itemKeyID != keyID {
+			continue
+		}
+		if item.HasGUID && seen[item.GUID] {
+			continue
+		}
+		if item.HasGUID {
+			seen[item.GUID] = true
+		}
+		name := containerObjectName(idx, *item)
+		var owner *gameObject
+		if item.HasGUID {
+			owner = idx.ownerByItemGUID[item.GUID]
+		}
+		keys = append(keys, keyLocation{obj: item, name: name, owner: owner})
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if (a.owner != nil) != (b.owner != nil) {
+			return a.owner != nil
+		}
+		if a.obj.MapName != b.obj.MapName {
+			return a.obj.MapName < b.obj.MapName
+		}
+		if a.obj.LocationX/64 != b.obj.LocationX/64 {
+			return a.obj.LocationX/64 < b.obj.LocationX/64
+		}
+		if a.obj.LocationY/64 != b.obj.LocationY/64 {
+			return a.obj.LocationY/64 < b.obj.LocationY/64
+		}
+		if a.name != b.name {
+			return a.name < b.name
+		}
+		return a.obj.GUID < b.obj.GUID
+	})
+	fmt.Println("    Где находятся физические ключи:")
+	if len(keys) == 0 {
+		fmt.Println("      (физические экземпляры ключа в проиндексированном мире не найдены)")
+		return
+	}
+	for _, key := range keys {
+		if key.owner != nil {
+			ownerType := "UNKNOWN"
+			if int(key.owner.ObjectType) < len(typeNames) {
+				ownerType = typeNames[key.owner.ObjectType]
+			}
+			fmt.Printf("      • %s (Proto #%d) — в инвентаре: %s (%s, Proto #%d), карта: %s, сектор: (%d, %d)\n",
+				key.name, key.obj.PrototypeID, containerObjectName(idx, *key.owner),
+				ownerType, key.owner.PrototypeID, key.owner.MapName,
+				key.owner.LocationX/64, key.owner.LocationY/64)
+		} else {
+			guid := "без GUID"
+			if key.obj.HasGUID {
+				guid = key.obj.GUID
+			}
+			fmt.Printf("      • %s (Proto #%d, %s) — карта: %s, сектор: (%d, %d), тайл: (%d, %d)\n",
+				key.name, key.obj.PrototypeID, guid, key.obj.MapName,
+				key.obj.LocationX/64, key.obj.LocationY/64,
+				key.obj.LocationX, key.obj.LocationY)
+		}
+	}
+}
+
+type containerInventoryGroup struct {
+	protoID  uint32
+	name     string
+	quantity uint64
+	guids    []string
+	obj      *gameObject
+}
+
+func printContainerInventory(vfs *VFS, idx *contentIndex, container gameObject) {
+	if len(container.InventoryGUIDs) == 0 {
+		fmt.Println("\n  Содержимое инвентаря: (пусто или не сериализовано)")
+		return
+	}
+
+	type groupKey struct {
+		protoID uint32
+		name    string
+	}
+	groups := make(map[groupKey]*containerInventoryGroup)
+	var order []groupKey
+	for _, guid := range container.InventoryGUIDs {
+		item := idx.objectsByGUID[guid]
+		if item == nil {
+			key := groupKey{name: "<объект не найден: " + guid + ">"}
+			group := groups[key]
+			if group == nil {
+				group = &containerInventoryGroup{name: key.name}
+				groups[key] = group
+				order = append(order, key)
+			}
+			if guid != "" {
+				group.guids = append(group.guids, guid)
+			}
+			group.quantity++
+			continue
+		}
+
+		name := containerObjectName(idx, *item)
+		key := groupKey{protoID: item.PrototypeID, name: name}
+		group := groups[key]
+		if group == nil {
+			group = &containerInventoryGroup{
+				protoID: item.PrototypeID, name: name, obj: item,
+			}
+			groups[key] = group
+			order = append(order, key)
+		}
+		if item.GUID != "" {
+			group.guids = append(group.guids, item.GUID)
+		}
+		qty := uint64(item.Quantity)
+		if qty == 0 {
+			qty = 1
+		}
+		group.quantity += qty
+	}
+
+	// Стабильный вывод GUID независимо от порядка объектов в исходном индексе.
+	for _, group := range groups {
+		sort.Strings(group.guids)
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := order[i], order[j]
+		if a.protoID != b.protoID {
+			return a.protoID < b.protoID
+		}
+		return a.name < b.name
+	})
+
+	fmt.Println("\n  Содержимое инвентаря:")
+	for _, key := range order {
+		group := groups[key]
+		if group.obj == nil {
+			fmt.Printf("    • %s (количество: %d)", group.name, group.quantity)
+			if len(group.guids) == 1 {
+				fmt.Printf(" [GUID: %s]", group.guids[0])
+			}
+			fmt.Println()
+			if len(group.guids) > 1 {
+				fmt.Printf("      GUID: %s\n", strings.Join(group.guids, ", "))
+			}
+			continue
+		}
+
+		fmt.Printf("    • %s (Proto #%d)", group.name, group.protoID)
+		if group.quantity > 1 {
+			fmt.Printf(" × %d", group.quantity)
+		}
+		if len(group.guids) == 1 {
+			fmt.Printf(" [GUID: %s]", group.guids[0])
+		}
+		fmt.Println()
+		if len(group.guids) > 1 {
+			fmt.Printf("      GUID: %s\n", strings.Join(group.guids, ", "))
+		}
+
+		for _, script := range resolveObjectScripts(*group.obj, idx.protosByID, idx, vfs) {
+			origin := ""
+			if script.Inherited {
+				origin = " [из прототипа]"
+			}
+			path := script.ScriptFile
+			if path == "" {
+				path = fmt.Sprintf("<.scr #%d не найден>", script.ScriptID)
+			}
+			fmt.Printf("      └─ %s (#%d) -> %s%s\n",
+				script.EventName, script.ScriptID, path, origin)
+			if desc := idx.scriptDescs[script.ScriptID]; desc != "" {
+				desc = strings.TrimSpace(desc)
+				if len([]rune(desc)) > 100 {
+					desc = string([]rune(desc)[:100]) + "..."
+				}
+				fmt.Printf("         Описание: \"%s\"\n", desc)
+			}
+		}
+	}
+}
+
+func runContainerSearch(vfs *VFS, idx *contentIndex, query string) {
+	query = strings.TrimSpace(query)
+	queryLower := strings.ToLower(query)
+
+	fmt.Printf("\nПоиск контейнеров и тайников: \"%s\"\n", query)
+	fmt.Println(strings.Repeat("-", 90))
+	if query == "" {
+		fmt.Println("Пустой запрос. Укажите имя, ProtoID, GUID, название карты или сектор в формате map_name:X,Y.")
+		return
+	}
+
+	// Запрос с двоеточием трактуется как фильтр по карте и сектору.
+	// Разделяем по последнему двоеточию, как в runSectorScriptSearch.
+	sectorFilter := false
+	var mapName string
+	var sx, sy uint32
+	if colonIdx := strings.LastIndex(query, ":"); colonIdx >= 0 {
+		sectorFilter = true
+		mapName = strings.ToLower(strings.TrimSpace(query[:colonIdx]))
+		coordPart := strings.TrimSpace(query[colonIdx+1:])
+		if mapName == "" || coordPart == "" {
+			fmt.Println("Неверный формат сектора. Используйте map_name:X,Y или map_name:SectorID")
+			return
+		}
+
+		if strings.Contains(coordPart, ",") {
+			parts := strings.SplitN(coordPart, ",", 2)
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+				fmt.Println("Неверные координаты сектора. Ожидается X,Y (целые числа uint32)")
+				return
+			}
+			x, errX := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
+			y, errY := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 32)
+			if errX != nil || errY != nil {
+				fmt.Println("Неверные координаты сектора. Ожидается X,Y (целые числа uint32)")
+				return
+			}
+			sx, sy = uint32(x), uint32(y)
+		} else {
+			sectorID, err := strconv.ParseUint(coordPart, 10, 64)
+			if err != nil {
+				fmt.Println("Неверный SectorID. Ожидается целое число uint64")
+				return
+			}
+			sx = uint32(sectorID & 0x3FFFFFF)
+			sy = uint32(sectorID >> 26)
+		}
+		fmt.Printf("Фильтр сектора: карта %s, сектор (%d, %d)\n", mapName, sx, sy)
+	}
+
+	numericText := strings.TrimPrefix(query, "#")
+	queryNum, queryNumErr := strconv.ParseUint(numericText, 10, 32)
+	queryIsNumeric := queryNumErr == nil && !sectorFilter
+
+	var hits []*gameObject
+	for _, obj := range idx.allObjects {
+		if obj == nil || obj.Prototype || obj.ObjectType != 2 {
+			continue
+		}
+
+		if sectorFilter {
+			if !strings.EqualFold(obj.MapName, mapName) ||
+				obj.LocationX/64 != sx || obj.LocationY/64 != sy {
+				continue
+			}
+			hits = append(hits, obj)
+			continue
+		}
+
+		name := containerObjectName(idx, *obj)
+		effectiveKeyID, hasKeyID := effectiveObjectKeyID(*obj, idx.protosByID)
+		effectiveInvSource, hasInvSource := effectiveObjectInventorySource(*obj, idx.protosByID)
+		matchByID := queryIsNumeric && (obj.PrototypeID == uint32(queryNum) ||
+			(hasKeyID && effectiveKeyID == uint32(queryNum)) ||
+			(hasInvSource && effectiveInvSource == uint32(queryNum)))
+		matchByGUID := obj.HasGUID && strings.Contains(strings.ToLower(obj.GUID), queryLower)
+		matchByNameOrMap := strings.Contains(strings.ToLower(name), queryLower) ||
+			strings.Contains(strings.ToLower(obj.MapName), queryLower)
+		if matchByID || matchByGUID || matchByNameOrMap {
+			hits = append(hits, obj)
+		}
+	}
+
+	if len(hits) == 0 {
+		fmt.Println("Контейнеры не найдены.")
+		return
+	}
+
+	sort.Slice(hits, func(i, j int) bool {
+		a, b := hits[i], hits[j]
+		if a.MapName != b.MapName {
+			return a.MapName < b.MapName
+		}
+		if a.LocationX/64 != b.LocationX/64 {
+			return a.LocationX/64 < b.LocationX/64
+		}
+		if a.LocationY/64 != b.LocationY/64 {
+			return a.LocationY/64 < b.LocationY/64
+		}
+		nameA, nameB := containerObjectName(idx, *a), containerObjectName(idx, *b)
+		if nameA != nameB {
+			return nameA < nameB
+		}
+		if a.GUID != b.GUID {
+			return a.GUID < b.GUID
+		}
+		if a.PrototypeID != b.PrototypeID {
+			return a.PrototypeID < b.PrototypeID
+		}
+		return a.SourcePath < b.SourcePath
+	})
+
+	fmt.Printf("Найдено контейнеров: %d\n", len(hits))
+	for _, obj := range hits {
+		name := containerObjectName(idx, *obj)
+		guid := "без GUID"
+		if obj.HasGUID && obj.GUID != "" {
+			guid = obj.GUID
+		}
+		fmt.Printf("\n=== %s (Proto #%d, GUID: %s) ===\n", name, obj.PrototypeID, guid)
+		fmt.Printf("  Карта: %s, сектор: (%d, %d), тайл: (%d, %d)\n",
+			obj.MapName, obj.LocationX/64, obj.LocationY/64, obj.LocationX, obj.LocationY)
+		fmt.Printf("  Файл-источник: %s%s\n", obj.SourcePath, dSrc(vfs, obj.SourcePath))
+
+		if flags, ok := effectiveObjFlags(obj, idx.protosByID); ok {
+			fmt.Printf("  obj_flags: %s\n", formatObjFlags(flags))
+		} else {
+			fmt.Println("  obj_flags: не заданы")
+		}
+
+		lockDifficulty, hasLockDifficulty := effectiveObjectLockDifficulty(*obj, idx.protosByID)
+		if hasLockDifficulty && lockDifficulty > 0 {
+			fmt.Printf("  Сложность взлома: %d\n", lockDifficulty)
+		}
+		keyID, hasKeyID := effectiveObjectKeyID(*obj, idx.protosByID)
+		if hasKeyID && isValidID(keyID) {
+			fmt.Printf("  KeyID: #%d", keyID)
+			if keyName := idx.keyNames[keyID]; keyName != "" {
+				fmt.Printf(" — %s", keyName)
+			}
+			fmt.Println()
+			printContainerKeyLocations(idx, keyID)
+		} else {
+			fmt.Println("  Ключ: не задан")
+		}
+
+		printContainerScripts(vfs, idx, *obj, "Скрипты контейнера (SCRIPTS_IDX)")
+		invSrc, hasInvSrc := effectiveObjectInventorySource(*obj, idx.protosByID)
+		if hasInvSrc && invSrc != 0 {
+			rule := idx.invenSources[invSrc]
+			if rule == "" {
+				rule = "<описание InvenSource не найдено>"
+			}
+			fmt.Printf("\n  Генератор лута (InvenSource #%d): %s\n", invSrc, rule)
+		}
+		printContainerInventory(vfs, idx, *obj)
 	}
 }
