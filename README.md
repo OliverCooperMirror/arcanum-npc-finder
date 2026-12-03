@@ -63,6 +63,8 @@ go build -o arcanum_npc_finder .
 | `-dialog <запрос>` | Поиск диалогов по `DialogID`, имени `.dlg`-файла или подстроке в тексте реплик с выводом связанных NPC и вызывающих скриптов |
 | `-sector <запрос>` | Инспекция сектора карты в формате `map_name:X,Y` или `map_name:SectorID`: скрипт сектора, тайловые скрипты и список всех объектов |
 | `-script <ScriptID>` | Полный обратный поиск всех прототипов и экземпляров объектов, привязанных к указанному `ScriptID` |
+| `-gf <запрос>` | Поиск упоминаний глобального флага (`gf`) или глобальной переменной (`gv`) по ID (форматы: `42`, `#42`, `gf42`, `gv 42`): упоминания в `.scr`, `.dlg`, `rules/map.patch` и привязанные объекты/NPC |
+| `-h`, `--help` | Вывод сгруппированной справки по всем параметрам и примеров использования (также выводится при запуске без аргументов) |
 
 ---
 
@@ -108,13 +110,17 @@ go build -o arcanum_npc_finder .
 ./arcanum_npc_finder -game /path/to/Arcanum -container "Chest"
 ./arcanum_npc_finder -game /path/to/Arcanum -container "arcanum1-024-fixed:1409,1314"
 ```
-
+**9. Поиск глобальных флагов и переменных (`gf` / `gv`) по ID:**
+```bash
+./arcanum_npc_finder -game /path/to/Arcanum -gf 42
+./arcanum_npc_finder -game /path/to/Arcanum -gf "gf42"
+```
 ---
 
 ## Структура проекта
 
 * `main.go` — виртуальная файловая система (`VFS`), парсер `.dat`-архивов, бинарный ридер (`binReader`), декодер `CP1252 → UTF-8`, парсер объектов версии `119` (`.pro`, `.mob`, `.sec`), резолвер процедурных секторов (`terrain.tdf`), применение `rules/map.patch` и точка входа CLI.
-* `npc_details.go` — построение индекса контента (`contentIndex`), парсер байт-кода скриптов `.scr` и диалогов `.dlg`, граф вызовов (`bfsForward` / `bfsReverse`), инспекция NPC и реализация режимов `-item`, `-key`, `-container`, `-quest`, `-dialog`, `-sector`.
+* `npc_details.go` — построение индекса контента (`contentIndex`), парсер байт-кода скриптов `.scr` и диалогов `.dlg`, граф вызовов (`bfsForward` / `bfsReverse`), инспекция NPC и реализация режимов `-item`, `-key`, `-container`, `-quest`, `-dialog`, `-gf`, `-sector`.
 * `go.mod` — описание модуля Go (`arcanum-npc-finder`).
 
 ---
