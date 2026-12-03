@@ -58,6 +58,7 @@ go build -o arcanum_npc_finder .
 | `-details` | Расширенный вывод для найденных NPC: `obj_flags`, прямые и транзитивные скрипты, цепочки вызовов, реплики диалогов, `InvenSource` и сгруппированный инвентарь |
 | `-item <запрос>` | Поиск предметов по названию или `ProtoID`: расположение на картах, владельцы (NPC/контейнеры), правила генерации `InvenSource` и скупщики `InvenSourceBuy` |
 | `-key <запрос>` | Поиск ключей, дверей и замков по названию из `gamekey.mes` или числовому `KeyID` |
+| `-container <запрос>` | Поиск контейнеров (сундуков, шкафов, тайников) по имени, `ProtoID`, `GUID`, карте или сектору (`map_name:X,Y` / `map_name:SectorID`): сложность взлома, требуемый ключ и его местонахождение, скрипты/ловушки, `InvenSource` и содержимое инвентаря |
 | `-quest <запрос>` | Поиск квестов по тексту описания из `gamequestlog.mes` или `QuestID`, упоминаниям в `.scr`/`.dlg` и привязанным NPC |
 | `-dialog <запрос>` | Поиск диалогов по `DialogID`, имени `.dlg`-файла или подстроке в тексте реплик с выводом связанных NPC и вызывающих скриптов |
 | `-sector <запрос>` | Инспекция сектора карты в формате `map_name:X,Y` или `map_name:SectorID`: скрипт сектора, тайловые скрипты и список всех объектов |
@@ -102,13 +103,18 @@ go build -o arcanum_npc_finder .
 ```bash
 ./arcanum_npc_finder -game /path/to/Arcanum -script 2786
 ```
+**8. Поиск контейнеров, замков, ловушек и лута по имени, карте или сектору:**
+```bash
+./arcanum_npc_finder -game /path/to/Arcanum -container "Chest"
+./arcanum_npc_finder -game /path/to/Arcanum -container "arcanum1-024-fixed:1409,1314"
+```
 
 ---
 
 ## Структура проекта
 
 * `main.go` — виртуальная файловая система (`VFS`), парсер `.dat`-архивов, бинарный ридер (`binReader`), декодер `CP1252 → UTF-8`, парсер объектов версии `119` (`.pro`, `.mob`, `.sec`), резолвер процедурных секторов (`terrain.tdf`), применение `rules/map.patch` и точка входа CLI.
-* `npc_details.go` — построение индекса контента (`contentIndex`), парсер байт-кода скриптов `.scr` и диалогов `.dlg`, граф вызовов (`bfsForward` / `bfsReverse`), инспекция NPC и реализация режимов `-item`, `-key`, `-quest`, `-dialog`, `-sector`.
+* `npc_details.go` — построение индекса контента (`contentIndex`), парсер байт-кода скриптов `.scr` и диалогов `.dlg`, граф вызовов (`bfsForward` / `bfsReverse`), инспекция NPC и реализация режимов `-item`, `-key`, `-container`, `-quest`, `-dialog`, `-sector`.
 * `go.mod` — описание модуля Go (`arcanum-npc-finder`).
 
 ---
